@@ -147,5 +147,5 @@ jobs:
             # versions replaced by the pull above), stopped containers, unused
             # networks and build cache. Named volumes are never pruned - they
             # hold postgres/valkey/loki/grafana data.
-            docker system prune -f
+            docker system prune -af
           REMOTEEOF
