@@ -101,6 +101,9 @@ jobs:
           REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
           REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
           BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
+          CLUBPARTNER_PARTNER_USER_ID: ${{ secrets.CLUBPARTNER_PARTNER_USER_ID }}
+          CLUBPARTNER_EMAIL: ${{ secrets.CLUBPARTNER_EMAIL }}
+          CLUBPARTNER_PASSWORD: ${{ secrets.CLUBPARTNER_PASSWORD }}
           TAG: ${{ env.TAG }}
         run: |
           set -e
@@ -128,6 +131,9 @@ jobs:
               echo "BETTER_AUTH_SECRET=$BETTER_AUTH_SECRET"
               echo 'NODE_ENV=production'
               echo "DEPLOY_ENV=$DEPLOY_ENV"
+              echo "CLUBPARTNER_PARTNER_USER_ID=$CLUBPARTNER_PARTNER_USER_ID"
+              echo "CLUBPARTNER_EMAIL=$CLUBPARTNER_EMAIL"
+              echo "CLUBPARTNER_PASSWORD=$CLUBPARTNER_PASSWORD"
             } > .env
 
             # Back up the database before the stack is touched. Ensures the
