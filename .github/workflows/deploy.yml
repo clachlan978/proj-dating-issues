@@ -99,6 +99,30 @@ jobs:
 
           echo "Deploying $SOURCE_REF to $DEPLOY_ENV as $primary_tag"
 
+      - name: Validate registry secrets
+        env:
+          REGISTRY: ${{ secrets.REGISTRY }}
+          NAMESPACE: ${{ secrets.NAMESPACE }}
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          for name in REGISTRY NAMESPACE REGISTRY_USERNAME REGISTRY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing repository secret: $name"
+              exit 1
+            fi
+          done
+
+          # These values are interpolated into remote shell commands, so reject
+          # quotes, spaces and leading dashes.
+          [[ "$REGISTRY" =~ ^[A-Za-z0-9][A-Za-z0-9.:/_-]*$ ]] || { echo "::error::REGISTRY is invalid"; exit 1; }
+          [[ "$NAMESPACE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "::error::NAMESPACE is invalid"; exit 1; }
+          [[ "$REGISTRY_USERNAME" =~ ^[A-Za-z0-9_][A-Za-z0-9._@+-]*$ ]] || { echo "::error::REGISTRY_USERNAME is invalid"; exit 1; }
+
+          echo "registry secrets validated"
+
   build-and-push:
     name: Build ${{ matrix.app }}
     needs: validate
@@ -256,15 +280,19 @@ jobs:
             require_env_safe "$name"
           done
 
+          # Registry credentials are needed by every environment's docker login.
+          require REGISTRY
+          require REGISTRY_USERNAME
+          require REGISTRY_PASSWORD
+          [[ "$REGISTRY" =~ ^[A-Za-z0-9][A-Za-z0-9.:/_-]*$ ]] || { echo "::error::REGISTRY is invalid"; exit 1; }
+          [[ "$REGISTRY_USERNAME" =~ ^[A-Za-z0-9_][A-Za-z0-9._@+-]*$ ]] || { echo "::error::REGISTRY_USERNAME is invalid"; exit 1; }
+
           if [ "$DEPLOY_ENV" = "develop" ]; then
             echo "develop: secrets validated"
             exit 0
           fi
 
-          require REGISTRY
           require NAMESPACE
-          require REGISTRY_USERNAME
-          require REGISTRY_PASSWORD
           require POSTGRES_PASSWORD
           require GRAFANA_ADMIN_PASSWORD
           require ACME_EMAIL
@@ -273,7 +301,7 @@ jobs:
           require WORKSPACE_DOMAIN
           require LOGS_DOMAIN
 
-          [[ "$REGISTRY" =~ ^[A-Za-z0-9.:/_-]+$ ]] || { echo "::error::REGISTRY is invalid"; exit 1; }
+          [[ "$NAMESPACE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "::error::NAMESPACE is invalid"; exit 1; }
           [[ "$POSTGRES_PASSWORD" =~ ^[A-Za-z0-9._~-]+$ ]] || { echo "::error::POSTGRES_PASSWORD must be URL-safe (A-Za-z0-9._~-)"; exit 1; }
           [[ "$ACME_EMAIL" == *@* ]] || { echo "::error::ACME_EMAIL is invalid"; exit 1; }
 
@@ -287,6 +315,7 @@ jobs:
             require PROD_DEPLOY_SSH_KEY
             require PROD_DEPLOY_APP_DIR
             [[ "$PROD_DEPLOY_HOST" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "::error::PROD_DEPLOY_HOST is invalid"; exit 1; }
+            [[ "$PROD_DEPLOY_USER" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]] || { echo "::error::PROD_DEPLOY_USER is invalid"; exit 1; }
             [[ "$PROD_DEPLOY_APP_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]] || { echo "::error::PROD_DEPLOY_APP_DIR must be an absolute path without spaces"; exit 1; }
           fi
 
@@ -343,7 +372,7 @@ jobs:
             printf "CLUBPARTNER_PASSWORD='%s'\n" "${CLUBPARTNER_PASSWORD:-}"
           } > "$env_file"
           ssh "${ssh_opts[@]}" "$remote" \
-            "cat > '$DEPLOY_APP_DIR/.env.tmp' && chmod 600 '$DEPLOY_APP_DIR/.env.tmp' && mv '$DEPLOY_APP_DIR/.env.tmp' '$DEPLOY_APP_DIR/.env'" < "$env_file"
+            "umask 077; cat > '$DEPLOY_APP_DIR/.env.tmp' && chmod 600 '$DEPLOY_APP_DIR/.env.tmp' && mv '$DEPLOY_APP_DIR/.env.tmp' '$DEPLOY_APP_DIR/.env'" < "$env_file"
           rm -f "$env_file"
           trap - EXIT
 
@@ -410,7 +439,7 @@ jobs:
             printf "TZ='Asia/Shanghai'\n"
           } > "$env_file"
           ssh "${ssh_opts[@]}" "$remote" \
-            "cat > '$DEPLOY_APP_DIR/.env.tmp' && chmod 600 '$DEPLOY_APP_DIR/.env.tmp' && mv '$DEPLOY_APP_DIR/.env.tmp' '$DEPLOY_APP_DIR/.env'" < "$env_file"
+            "umask 077; cat > '$DEPLOY_APP_DIR/.env.tmp' && chmod 600 '$DEPLOY_APP_DIR/.env.tmp' && mv '$DEPLOY_APP_DIR/.env.tmp' '$DEPLOY_APP_DIR/.env'" < "$env_file"
           rm -f "$env_file"
           trap - EXIT
 
@@ -497,7 +526,7 @@ jobs:
             printf "TZ='Asia/Shanghai'\n"
           } > "$env_file"
           ssh "${ssh_opts[@]}" "$remote" \
-            "cat > '$DEPLOY_APP_DIR/.env.tmp' && chmod 600 '$DEPLOY_APP_DIR/.env.tmp' && mv '$DEPLOY_APP_DIR/.env.tmp' '$DEPLOY_APP_DIR/.env'" < "$env_file"
+            "umask 077; cat > '$DEPLOY_APP_DIR/.env.tmp' && chmod 600 '$DEPLOY_APP_DIR/.env.tmp' && mv '$DEPLOY_APP_DIR/.env.tmp' '$DEPLOY_APP_DIR/.env'" < "$env_file"
           rm -f "$env_file"
           trap - EXIT
 
@@ -579,7 +608,10 @@ jobs:
             rm -f "$old"
           done
 
+          # Staging images older than 7 days are collected; this bounds the
+          # rollback window without keeping every release tag forever.
           docker image prune -f
+          docker image prune -af --filter "until=168h"
           docker container prune -f
           REMOTE
 
