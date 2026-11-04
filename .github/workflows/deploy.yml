@@ -1,34 +1,110 @@
 name: Deploy
 
+# Deploys one ref to one environment:
+#   develop    -> master       -> docker/develop-server (unchanged)
+#   staging    -> release/vX.Y -> docker/stg-server: restore the newest
+#                                 production pre-deploy dump, then migrate
+#   production -> vX.Y tag     -> docker/prod-server: pre-deploy backup,
+#                                 migrate, then roll out
+#
+# Server credentials and application secrets are environment-scoped: the same
+# secret names point at different servers per GitHub Environment.
+
 on:
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Image tag"
-        required: false
-        default: "latest"
       deploy_env:
         description: "Deploy environment"
-        required: false
-        default: "develop"
+        required: true
+        default: develop
+        type: choice
+        options:
+          - develop
+          - staging
+          - production
+      ref:
+        description: "Source ref (develop=master, staging=release/vX.Y, production=vX.Y)"
+        required: true
+        default: master
+        type: string
+
+permissions:
+  contents: read
 
 concurrency:
-  group: deploy-${{ github.event.inputs.deploy_env }}
-  cancel-in-progress: true
+  group: deploy-${{ inputs.deploy_env }}
+  cancel-in-progress: ${{ inputs.deploy_env != 'production' }}
 
 env:
   REGISTRY: ${{ secrets.REGISTRY }}
   NAMESPACE: ${{ secrets.NAMESPACE }}
-  TAG: ${{ github.event.inputs.tag }}
-  DEPLOY_ENV: ${{ github.event.inputs.deploy_env }}
   DOCKER_BUILD_RECORD_UPLOAD: false
 
 jobs:
+  validate:
+    name: Validate inputs
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.derive.outputs.version }}
+      primary_tag: ${{ steps.derive.outputs.primary_tag }}
+      secondary_tag: ${{ steps.derive.outputs.secondary_tag }}
+    steps:
+      - name: Derive version and image tags
+        id: derive
+        env:
+          DEPLOY_ENV: ${{ inputs.deploy_env }}
+          SOURCE_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+
+          case "$DEPLOY_ENV" in
+            develop)
+              if [ "$SOURCE_REF" != "master" ]; then
+                echo "::error::develop deploys master, got '$SOURCE_REF'"
+                exit 1
+              fi
+              version="develop"
+              primary_tag="develop"
+              secondary_tag=""
+              ;;
+            staging)
+              if ! [[ "$SOURCE_REF" =~ ^release/v[0-9]+\.[0-9]+$ ]]; then
+                echo "::error::staging ref must match release/vX.Y, got '$SOURCE_REF'"
+                exit 1
+              fi
+              version="${SOURCE_REF#release/}"
+              primary_tag="${version}-staging"
+              secondary_tag="staging"
+              ;;
+            production)
+              if ! [[ "$SOURCE_REF" =~ ^v[0-9]+\.[0-9]+$ ]]; then
+                echo "::error::production ref must match vX.Y, got '$SOURCE_REF'"
+                exit 1
+              fi
+              version="$SOURCE_REF"
+              primary_tag="$version"
+              secondary_tag="production"
+              ;;
+            *)
+              echo "::error::unknown deploy_env '$DEPLOY_ENV'"
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "version=$version"
+            echo "primary_tag=$primary_tag"
+            echo "secondary_tag=$secondary_tag"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Deploying $SOURCE_REF to $DEPLOY_ENV as $primary_tag"
+
   build-and-push:
-    name: Build and push ${{ matrix.app }}
+    name: Build ${{ matrix.app }}
+    needs: validate
     runs-on: ubuntu-latest
     strategy:
-      # max-parallel: 1
+      fail-fast: false
       matrix:
         include:
           - app: dashboard
@@ -42,8 +118,14 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: yinheli/proj-dating
+          ref: ${{ inputs.ref }}
           ssh-key: ${{ secrets.GH_SSH_KEY }}
           persist-credentials: false
+          fetch-depth: 0
+
+      - name: Resolve source revision
+        id: source
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -55,13 +137,24 @@ jobs:
           username: ${{ secrets.REGISTRY_USERNAME }}
           password: ${{ secrets.REGISTRY_PASSWORD }}
 
-      - name: Extract metadata for ${{ matrix.app }}
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.NAMESPACE }}/proj-dating-${{ matrix.app }}
-          tags: |
-            type=raw,value=${{ env.DEPLOY_ENV }}
+      - name: Build image tags
+        id: tags
+        env:
+          APP: ${{ matrix.app }}
+          PRIMARY_TAG: ${{ needs.validate.outputs.primary_tag }}
+          SECONDARY_TAG: ${{ needs.validate.outputs.secondary_tag }}
+        run: |
+          set -euo pipefail
+
+          image="${REGISTRY}/${NAMESPACE}/proj-dating-${APP}"
+          {
+            echo "tags<<EOF"
+            echo "${image}:${PRIMARY_TAG}"
+            if [ -n "$SECONDARY_TAG" ]; then
+              echo "${image}:${SECONDARY_TAG}"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build and push ${{ matrix.app }}
         uses: docker/build-push-action@v7
@@ -69,89 +162,430 @@ jobs:
           context: .
           file: ${{ matrix.dockerfile }}
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ steps.tags.outputs.tags }}
           build-args: |
             NODE_ENV=production
-            DEPLOY_ENV=${{ env.DEPLOY_ENV }}
-            NEXT_PUBLIC_GIT_COMMIT=${{ github.sha }}
+            DEPLOY_ENV=${{ inputs.deploy_env }}
+            NEXT_PUBLIC_GIT_COMMIT=${{ steps.source.outputs.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: false
           sbom: false
 
   deploy:
-    needs: build-and-push
-    name: Deploy to ${{ github.event.inputs.deploy_env }} server
+    name: Deploy ${{ inputs.deploy_env }}
+    needs: [validate, build-and-push]
     runs-on: ubuntu-latest
+    environment: ${{ inputs.deploy_env }}
+    env:
+      DEPLOY_ENV: ${{ inputs.deploy_env }}
+      IMAGE_TAG: ${{ needs.validate.outputs.primary_tag }}
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+      DEPLOY_APP_DIR: ${{ secrets.DEPLOY_APP_DIR }}
+      REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+      REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+      BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
+      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+      POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+      GRAFANA_ADMIN_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
+      ACME_EMAIL: ${{ secrets.ACME_EMAIL }}
+      DASHBOARD_DOMAIN: ${{ secrets.DASHBOARD_DOMAIN }}
+      STUDIO_DOMAIN: ${{ secrets.STUDIO_DOMAIN }}
+      WORKSPACE_DOMAIN: ${{ secrets.WORKSPACE_DOMAIN }}
+      LOGS_DOMAIN: ${{ secrets.LOGS_DOMAIN }}
+      PROD_DEPLOY_HOST: ${{ secrets.PROD_DEPLOY_HOST }}
+      PROD_DEPLOY_USER: ${{ secrets.PROD_DEPLOY_USER }}
+      PROD_DEPLOY_SSH_KEY: ${{ secrets.PROD_DEPLOY_SSH_KEY }}
+      PROD_DEPLOY_APP_DIR: ${{ secrets.PROD_DEPLOY_APP_DIR }}
     steps:
       - name: Checkout dating repo
         uses: actions/checkout@v6
         with:
           repository: yinheli/proj-dating
+          ref: ${{ inputs.ref }}
           ssh-key: ${{ secrets.GH_SSH_KEY }}
           persist-credentials: false
 
-      - name: Deploy to server
+      - name: Validate deployment secrets
+        run: |
+          set -euo pipefail
+
+          require() {
+            local name="$1"
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing required secret: $name"
+              exit 1
+            fi
+          }
+
+          require_env_safe() {
+            local name="$1"
+            local value="${!name:-}"
+            case "$value" in
+              *"'"*)
+                echo "::error::$name must not contain single quotes"
+                exit 1
+                ;;
+            esac
+            if [[ "$value" == *$'\n'* ]]; then
+              echo "::error::$name must not contain newlines"
+              exit 1
+            fi
+          }
+
+          require DEPLOY_HOST
+          require DEPLOY_USER
+          require DEPLOY_SSH_KEY
+          require DEPLOY_APP_DIR
+          require BETTER_AUTH_SECRET
+          require IMAGE_TAG
+
+          if [ "${#BETTER_AUTH_SECRET}" -lt 32 ]; then
+            echo "::error::BETTER_AUTH_SECRET must be at least 32 characters"
+            exit 1
+          fi
+          [[ "$DEPLOY_HOST" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "::error::DEPLOY_HOST must be a hostname or IP"; exit 1; }
+          [[ "$DEPLOY_USER" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]] || { echo "::error::DEPLOY_USER is invalid"; exit 1; }
+          [[ "$DEPLOY_APP_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]] || { echo "::error::DEPLOY_APP_DIR must be an absolute path without spaces"; exit 1; }
+
+          for name in DEPLOY_APP_DIR BETTER_AUTH_SECRET POSTGRES_PASSWORD GRAFANA_ADMIN_PASSWORD \
+                      ACME_EMAIL DASHBOARD_DOMAIN STUDIO_DOMAIN WORKSPACE_DOMAIN LOGS_DOMAIN \
+                      SENTRY_DSN CLUBPARTNER_PARTNER_USER_ID CLUBPARTNER_EMAIL CLUBPARTNER_PASSWORD; do
+            require_env_safe "$name"
+          done
+
+          if [ "$DEPLOY_ENV" = "develop" ]; then
+            echo "develop: secrets validated"
+            exit 0
+          fi
+
+          require REGISTRY
+          require NAMESPACE
+          require REGISTRY_USERNAME
+          require REGISTRY_PASSWORD
+          require POSTGRES_PASSWORD
+          require GRAFANA_ADMIN_PASSWORD
+          require ACME_EMAIL
+          require DASHBOARD_DOMAIN
+          require STUDIO_DOMAIN
+          require WORKSPACE_DOMAIN
+          require LOGS_DOMAIN
+
+          [[ "$REGISTRY" =~ ^[A-Za-z0-9.:/_-]+$ ]] || { echo "::error::REGISTRY is invalid"; exit 1; }
+          [[ "$POSTGRES_PASSWORD" =~ ^[A-Za-z0-9._~-]+$ ]] || { echo "::error::POSTGRES_PASSWORD must be URL-safe (A-Za-z0-9._~-)"; exit 1; }
+          [[ "$ACME_EMAIL" == *@* ]] || { echo "::error::ACME_EMAIL is invalid"; exit 1; }
+
+          for domain in "$DASHBOARD_DOMAIN" "$STUDIO_DOMAIN" "$WORKSPACE_DOMAIN" "$LOGS_DOMAIN"; do
+            [[ "$domain" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "::error::Invalid domain: $domain"; exit 1; }
+          done
+
+          if [ "$DEPLOY_ENV" = "staging" ]; then
+            require PROD_DEPLOY_HOST
+            require PROD_DEPLOY_USER
+            require PROD_DEPLOY_SSH_KEY
+            require PROD_DEPLOY_APP_DIR
+            [[ "$PROD_DEPLOY_HOST" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "::error::PROD_DEPLOY_HOST is invalid"; exit 1; }
+            [[ "$PROD_DEPLOY_APP_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]] || { echo "::error::PROD_DEPLOY_APP_DIR must be an absolute path without spaces"; exit 1; }
+          fi
+
+          echo "$DEPLOY_ENV: secrets validated"
+
+      - name: Set up SSH agent
+        run: |
+          set -euo pipefail
+          eval "$(ssh-agent -s)" >/dev/null
+          echo "$DEPLOY_SSH_KEY" | ssh-add - >/dev/null
+          if [ -n "${PROD_DEPLOY_SSH_KEY:-}" ]; then
+            echo "$PROD_DEPLOY_SSH_KEY" | ssh-add - >/dev/null
+          fi
+          {
+            echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK"
+            echo "SSH_AGENT_PID=$SSH_AGENT_PID"
+          } >> "$GITHUB_ENV"
+
+      - name: Deploy develop
+        if: inputs.deploy_env == 'develop'
         env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DEPLOY_APP_DIR: ${{ secrets.DEPLOY_APP_DIR }}
-          REGISTRY: ${{ env.REGISTRY }}
-          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
-          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
-          BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
           CLUBPARTNER_PARTNER_USER_ID: ${{ secrets.CLUBPARTNER_PARTNER_USER_ID }}
           CLUBPARTNER_EMAIL: ${{ secrets.CLUBPARTNER_EMAIL }}
           CLUBPARTNER_PASSWORD: ${{ secrets.CLUBPARTNER_PASSWORD }}
-          TAG: ${{ env.TAG }}
         run: |
-          set -e
-          eval $(ssh-agent -s)
-          echo "$DEPLOY_SSH_KEY" | ssh-add -
+          set -euo pipefail
+          ssh_opts=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+          remote="${DEPLOY_USER}@${DEPLOY_HOST}"
 
-          ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-            "$DEPLOY_USER@$DEPLOY_HOST" "mkdir -p $DEPLOY_APP_DIR"
+          ssh "${ssh_opts[@]}" "$remote" \
+            "mkdir -p '$DEPLOY_APP_DIR/traefik'"
 
           tar cz -C docker/develop-server docker-compose.yaml alloy tempo grafana backup loki | \
-            ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-              "$DEPLOY_USER@$DEPLOY_HOST" "cd $DEPLOY_APP_DIR && tar xz && mkdir -p traefik"
+            ssh "${ssh_opts[@]}" "$remote" "tar xz -C '$DEPLOY_APP_DIR'"
 
-          ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-            "$DEPLOY_USER@$DEPLOY_HOST" << REMOTEEOF
-            set -e
+          ssh "${ssh_opts[@]}" "$remote" "cd '$DEPLOY_APP_DIR' && sh -s" <<'REMOTE'
+          set -eu
+          if [ ! -f traefik/acme.json ]; then
+            touch traefik/acme.json
+            chmod 600 traefik/acme.json
+          fi
+          REMOTE
 
-            echo "$REGISTRY_PASSWORD" | docker login "$REGISTRY" -u "$REGISTRY_USERNAME" --password-stdin
+          env_file="$(mktemp)"
+          trap 'rm -f "$env_file"' EXIT
+          {
+            printf "DATABASE_URL='postgresql://dating:dating@localhost:5432/dating'\n"
+            printf "DATABASE_ADMIN_URL='postgresql://dating:dating@localhost:5432/postgres'\n"
+            printf "BETTER_AUTH_SECRET='%s'\n" "$BETTER_AUTH_SECRET"
+            printf "NODE_ENV='production'\n"
+            printf "DEPLOY_ENV='develop'\n"
+            printf "CLUBPARTNER_PARTNER_USER_ID='%s'\n" "${CLUBPARTNER_PARTNER_USER_ID:-}"
+            printf "CLUBPARTNER_EMAIL='%s'\n" "${CLUBPARTNER_EMAIL:-}"
+            printf "CLUBPARTNER_PASSWORD='%s'\n" "${CLUBPARTNER_PASSWORD:-}"
+          } > "$env_file"
+          ssh "${ssh_opts[@]}" "$remote" \
+            "cat > '$DEPLOY_APP_DIR/.env.tmp' && chmod 600 '$DEPLOY_APP_DIR/.env.tmp' && mv '$DEPLOY_APP_DIR/.env.tmp' '$DEPLOY_APP_DIR/.env'" < "$env_file"
+          rm -f "$env_file"
+          trap - EXIT
 
-            cd "$DEPLOY_APP_DIR"
+          printf '%s' "$REGISTRY_PASSWORD" | ssh "${ssh_opts[@]}" "$remote" \
+            "docker login '$REGISTRY' -u '$REGISTRY_USERNAME' --password-stdin" >/dev/null
 
-            {
-              echo 'DATABASE_URL=postgresql://dating:dating@localhost:5432/dating'
-              echo 'DATABASE_ADMIN_URL=postgresql://dating:dating@localhost:5432/postgres'
-              echo "BETTER_AUTH_SECRET=$BETTER_AUTH_SECRET"
-              echo 'NODE_ENV=production'
-              echo "DEPLOY_ENV=$DEPLOY_ENV"
-              echo "CLUBPARTNER_PARTNER_USER_ID=$CLUBPARTNER_PARTNER_USER_ID"
-              echo "CLUBPARTNER_EMAIL=$CLUBPARTNER_EMAIL"
-              echo "CLUBPARTNER_PASSWORD=$CLUBPARTNER_PASSWORD"
-            } > .env
+          ssh "${ssh_opts[@]}" "$remote" "cd '$DEPLOY_APP_DIR' && sh -s" <<'REMOTE'
+          set -eu
+          # Back up before touching the stack; < /dev/null keeps docker compose
+          # exec from consuming the rest of this stdin script.
+          docker compose up -d pg-backup
+          docker compose exec -T pg-backup sh /usr/local/bin/db-backup.sh < /dev/null
 
-            # Back up the database before the stack is touched. Ensures the
-            # backup container exists (idempotent), then dumps and prunes to 10.
-            # Skips with a warning when postgres is still initializing (first deploy).
-            # Note: < /dev/null keeps `docker compose exec` from consuming the
-            # remaining heredoc as stdin, which would silently abort the script.
-            docker compose up -d pg-backup
-            docker compose exec -T pg-backup sh /usr/local/bin/db-backup.sh < /dev/null
+          docker compose pull dashboard studio workspace
+          # Migrate before starting new code: the workspace writes columns that
+          # older schemas do not have.
+          docker compose run --rm -T dashboard npx tsx apps/dashboard/src/scripts/hook-deploy.ts < /dev/null
+          docker compose up -d
 
-            docker compose pull dashboard studio workspace
-            docker compose up -d
+          # Free disk after the rollout; named volumes are never pruned.
+          docker system prune -af
+          REMOTE
 
-            docker compose run --rm -T dashboard node apps/dashboard/bundles/hook-deploy.js < /dev/null
+      - name: Deploy production
+        if: inputs.deploy_env == 'production'
+        env:
+          CLUBPARTNER_PARTNER_USER_ID: ${{ secrets.CLUBPARTNER_PARTNER_USER_ID }}
+          CLUBPARTNER_EMAIL: ${{ secrets.CLUBPARTNER_EMAIL }}
+          CLUBPARTNER_PASSWORD: ${{ secrets.CLUBPARTNER_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ssh_opts=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+          remote="${DEPLOY_USER}@${DEPLOY_HOST}"
 
-            # Free disk after the rollout: remove dangling images (old app
-            # versions replaced by the pull above), stopped containers, unused
-            # networks and build cache. Named volumes are never pruned - they
-            # hold postgres/valkey/loki/grafana data.
-            docker system prune -af
-          REMOTEEOF
+          ssh "${ssh_opts[@]}" "$remote" \
+            "mkdir -p '$DEPLOY_APP_DIR/server' '$DEPLOY_APP_DIR/traefik' '$DEPLOY_APP_DIR/backups/database'"
+
+          tar cz -C docker/server docker-compose.yaml alloy loki tempo grafana backup | \
+            ssh "${ssh_opts[@]}" "$remote" "tar xz -C '$DEPLOY_APP_DIR/server'"
+          tar cz -C docker/prod-server docker-compose.yaml README.md | \
+            ssh "${ssh_opts[@]}" "$remote" "tar xz -C '$DEPLOY_APP_DIR'"
+
+          env_file="$(mktemp)"
+          trap 'rm -f "$env_file"' EXIT
+          {
+            printf "DEPLOY_ENV='production'\n"
+            printf "IMAGE_TAG='%s'\n" "$IMAGE_TAG"
+            printf "REGISTRY='%s'\n" "$REGISTRY"
+            printf "NAMESPACE='%s'\n" "$NAMESPACE"
+            printf "COMPOSE_PROFILES='workers,observability'\n"
+            printf "SERVER_DIR='./server'\n"
+            printf "POSTGRES_PASSWORD='%s'\n" "$POSTGRES_PASSWORD"
+            printf "BETTER_AUTH_SECRET='%s'\n" "$BETTER_AUTH_SECRET"
+            printf "SENTRY_DSN='%s'\n" "${SENTRY_DSN:-}"
+            printf "GRAFANA_ADMIN_PASSWORD='%s'\n" "$GRAFANA_ADMIN_PASSWORD"
+            printf "ACME_EMAIL='%s'\n" "$ACME_EMAIL"
+            printf "DASHBOARD_DOMAIN='%s'\n" "$DASHBOARD_DOMAIN"
+            printf "STUDIO_DOMAIN='%s'\n" "$STUDIO_DOMAIN"
+            printf "WORKSPACE_DOMAIN='%s'\n" "$WORKSPACE_DOMAIN"
+            printf "LOGS_DOMAIN='%s'\n" "$LOGS_DOMAIN"
+            printf "CLUBPARTNER_PARTNER_USER_ID='%s'\n" "${CLUBPARTNER_PARTNER_USER_ID:-}"
+            printf "CLUBPARTNER_EMAIL='%s'\n" "${CLUBPARTNER_EMAIL:-}"
+            printf "CLUBPARTNER_PASSWORD='%s'\n" "${CLUBPARTNER_PASSWORD:-}"
+            printf "TZ='Asia/Shanghai'\n"
+          } > "$env_file"
+          ssh "${ssh_opts[@]}" "$remote" \
+            "cat > '$DEPLOY_APP_DIR/.env.tmp' && chmod 600 '$DEPLOY_APP_DIR/.env.tmp' && mv '$DEPLOY_APP_DIR/.env.tmp' '$DEPLOY_APP_DIR/.env'" < "$env_file"
+          rm -f "$env_file"
+          trap - EXIT
+
+          ssh "${ssh_opts[@]}" "$remote" "cd '$DEPLOY_APP_DIR' && sh -s" <<'REMOTE'
+          set -eu
+          if [ ! -f traefik/acme.json ]; then
+            touch traefik/acme.json
+            chmod 600 traefik/acme.json
+          fi
+          REMOTE
+
+          printf '%s' "$REGISTRY_PASSWORD" | ssh "${ssh_opts[@]}" "$remote" \
+            "docker login '$REGISTRY' -u '$REGISTRY_USERNAME' --password-stdin" >/dev/null
+
+          ssh "${ssh_opts[@]}" "$remote" "cd '$DEPLOY_APP_DIR' && sh -s" <<'REMOTE'
+          set -eu
+          # 1. Back up before anything is touched. aborts the deploy on failure.
+          docker compose up -d pg-backup
+          docker compose exec -T pg-backup sh /usr/local/bin/db-backup.sh predeploy < /dev/null
+
+          # 2. Pull and migrate before starting the new code.
+          docker compose pull dashboard studio workspace
+          docker compose run --rm -T dashboard npx tsx apps/dashboard/src/scripts/hook-deploy.ts < /dev/null
+
+          # 3. Roll out and wait for every healthcheck.
+          docker compose up -d --remove-orphans --wait --wait-timeout 300
+
+          for svc in dashboard studio workspace; do
+            attempt=0
+            until docker compose exec -T "$svc" node -e "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))" < /dev/null; do
+              attempt=$((attempt + 1))
+              if [ "$attempt" -ge 30 ]; then
+                echo "ERROR: $svc failed its HTTP health check" >&2
+                exit 1
+              fi
+              sleep 2
+            done
+          done
+
+          # 4. Keep two weeks of images for rollback; never prune volumes.
+          docker image prune -f
+          docker image prune -af --filter "until=336h"
+          docker container prune -f
+          REMOTE
+
+      - name: Deploy staging
+        if: inputs.deploy_env == 'staging'
+        run: |
+          set -euo pipefail
+          ssh_opts=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+          remote="${DEPLOY_USER}@${DEPLOY_HOST}"
+          prod_remote="${PROD_DEPLOY_USER}@${PROD_DEPLOY_HOST}"
+
+          ssh "${ssh_opts[@]}" "$remote" \
+            "mkdir -p '$DEPLOY_APP_DIR/server' '$DEPLOY_APP_DIR/traefik' '$DEPLOY_APP_DIR/backups/database' '$DEPLOY_APP_DIR/backups/restore'"
+
+          tar cz -C docker/server docker-compose.yaml alloy loki tempo grafana backup | \
+            ssh "${ssh_opts[@]}" "$remote" "tar xz -C '$DEPLOY_APP_DIR/server'"
+          tar cz -C docker/stg-server docker-compose.yaml restore-db.sh README.md | \
+            ssh "${ssh_opts[@]}" "$remote" "tar xz -C '$DEPLOY_APP_DIR'"
+
+          env_file="$(mktemp)"
+          trap 'rm -f "$env_file"' EXIT
+          {
+            printf "DEPLOY_ENV='staging'\n"
+            printf "IMAGE_TAG='%s'\n" "$IMAGE_TAG"
+            printf "REGISTRY='%s'\n" "$REGISTRY"
+            printf "NAMESPACE='%s'\n" "$NAMESPACE"
+            printf "COMPOSE_PROFILES='observability'\n"
+            printf "SERVER_DIR='./server'\n"
+            printf "POSTGRES_PASSWORD='%s'\n" "$POSTGRES_PASSWORD"
+            printf "BETTER_AUTH_SECRET='%s'\n" "$BETTER_AUTH_SECRET"
+            printf "SENTRY_DSN='%s'\n" "${SENTRY_DSN:-}"
+            printf "GRAFANA_ADMIN_PASSWORD='%s'\n" "$GRAFANA_ADMIN_PASSWORD"
+            printf "ACME_EMAIL='%s'\n" "$ACME_EMAIL"
+            printf "DASHBOARD_DOMAIN='%s'\n" "$DASHBOARD_DOMAIN"
+            printf "STUDIO_DOMAIN='%s'\n" "$STUDIO_DOMAIN"
+            printf "WORKSPACE_DOMAIN='%s'\n" "$WORKSPACE_DOMAIN"
+            printf "LOGS_DOMAIN='%s'\n" "$LOGS_DOMAIN"
+            # Staging must never act on real platform accounts.
+            printf "CLUBPARTNER_PARTNER_USER_ID=''\n"
+            printf "CLUBPARTNER_EMAIL=''\n"
+            printf "CLUBPARTNER_PASSWORD=''\n"
+            printf "TZ='Asia/Shanghai'\n"
+          } > "$env_file"
+          ssh "${ssh_opts[@]}" "$remote" \
+            "cat > '$DEPLOY_APP_DIR/.env.tmp' && chmod 600 '$DEPLOY_APP_DIR/.env.tmp' && mv '$DEPLOY_APP_DIR/.env.tmp' '$DEPLOY_APP_DIR/.env'" < "$env_file"
+          rm -f "$env_file"
+          trap - EXIT
+
+          ssh "${ssh_opts[@]}" "$remote" "cd '$DEPLOY_APP_DIR' && sh -s" <<'REMOTE'
+          set -eu
+          if [ ! -f traefik/acme.json ]; then
+            touch traefik/acme.json
+            chmod 600 traefik/acme.json
+          fi
+          REMOTE
+
+          printf '%s' "$REGISTRY_PASSWORD" | ssh "${ssh_opts[@]}" "$remote" \
+            "docker login '$REGISTRY' -u '$REGISTRY_USERNAME' --password-stdin" >/dev/null
+
+          # Fresh pre-deploy dump on production, taken right now.
+          ssh "${ssh_opts[@]}" "$prod_remote" "cd '$PROD_DEPLOY_APP_DIR' && sh -s" <<'REMOTE'
+          set -eu
+          docker compose up -d pg-backup
+          docker compose exec -T pg-backup sh /usr/local/bin/db-backup.sh predeploy < /dev/null
+          REMOTE
+
+          DUMP_PATH="$(ssh "${ssh_opts[@]}" "$prod_remote" \
+            "ls -1t '$PROD_DEPLOY_APP_DIR'/backups/database/*.dump 2>/dev/null | head -n 1")"
+          if [ -z "$DUMP_PATH" ]; then
+            echo "::error::No production database dump found"
+            exit 1
+          fi
+          if ! [[ "$DUMP_PATH" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::Unexpected production dump path: $DUMP_PATH"
+            exit 1
+          fi
+
+          DUMP_NAME="$(basename "$DUMP_PATH")"
+          if ! [[ "$DUMP_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Unexpected production dump name: $DUMP_NAME"
+            exit 1
+          fi
+          RESTORE_PATH="$DEPLOY_APP_DIR/backups/restore/$DUMP_NAME"
+
+          # Stream prod -> runner -> stg. The production key stays in the SSH
+          # agent and is never written to the staging host.
+          cleanup_restore() {
+            ssh "${ssh_opts[@]}" "$remote" "rm -f '$RESTORE_PATH'" >/dev/null 2>&1 || true
+          }
+          trap 'cleanup_restore' EXIT INT TERM
+          if ! ssh "${ssh_opts[@]}" "$prod_remote" "cat '$DUMP_PATH'" | \
+               ssh "${ssh_opts[@]}" "$remote" "cat > '$RESTORE_PATH'"; then
+            echo "::error::Failed to transfer the production dump to staging"
+            exit 1
+          fi
+          trap - EXIT INT TERM
+
+          ssh "${ssh_opts[@]}" "$remote" "chmod 600 '$RESTORE_PATH' && test -s '$RESTORE_PATH'"
+
+          echo "Restoring $DUMP_NAME on staging"
+          ssh "${ssh_opts[@]}" "$remote" \
+            "cd '$DEPLOY_APP_DIR' && sh ./restore-db.sh 'backups/restore/$DUMP_NAME'"
+
+          ssh "${ssh_opts[@]}" "$remote" "cd '$DEPLOY_APP_DIR' && sh -s" <<'REMOTE'
+          set -eu
+          docker compose pull dashboard studio workspace
+          docker compose run --rm -T dashboard npx tsx apps/dashboard/src/scripts/hook-deploy.ts < /dev/null
+          docker compose up -d --remove-orphans --wait --wait-timeout 300
+
+          for svc in dashboard studio workspace; do
+            attempt=0
+            until docker compose exec -T "$svc" node -e "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))" < /dev/null; do
+              attempt=$((attempt + 1))
+              if [ "$attempt" -ge 30 ]; then
+                echo "ERROR: $svc failed its HTTP health check" >&2
+                exit 1
+              fi
+              sleep 2
+            done
+          done
+
+          # Keep the current dump plus the previous one for manual retries.
+          ls -1t backups/restore/*.dump 2>/dev/null | tail -n +3 | while IFS= read -r old; do
+            rm -f "$old"
+          done
+
+          docker image prune -f
+          docker container prune -f
+          REMOTE
+
+      - name: Stop SSH agent
+        if: always()
+        run: |
+          if [ -n "${SSH_AGENT_PID:-}" ]; then
+            kill "$SSH_AGENT_PID" 2>/dev/null || true
+          fi
