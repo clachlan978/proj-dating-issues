@@ -541,11 +541,12 @@ jobs:
           printf '%s' "$REGISTRY_PASSWORD" | ssh "${ssh_opts[@]}" "$remote" \
             "docker login '$REGISTRY' -u '$REGISTRY_USERNAME' --password-stdin" >/dev/null
 
-          # Fresh pre-deploy dump on production, taken right now.
+          # Fresh staging copy on production, taken right now. A separate kind
+          # keeps its retention from evicting production pre-deploy backups.
           ssh "${ssh_opts[@]}" "$prod_remote" "cd '$PROD_DEPLOY_APP_DIR' && sh -s" <<'REMOTE'
           set -eu
           docker compose up -d pg-backup
-          docker compose exec -T pg-backup sh /usr/local/bin/db-backup.sh predeploy < /dev/null
+          docker compose exec -T pg-backup sh /usr/local/bin/db-backup.sh stgcopy < /dev/null
           REMOTE
 
           DUMP_PATH="$(ssh "${ssh_opts[@]}" "$prod_remote" \
