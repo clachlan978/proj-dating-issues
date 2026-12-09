@@ -147,7 +147,7 @@ jobs:
             docker compose pull dashboard studio workspace
             docker compose up -d
 
-            docker compose run --rm dashboard node apps/dashboard/bundles/hook-deploy.js
+            docker compose run --rm -T dashboard node apps/dashboard/bundles/hook-deploy.js < /dev/null
 
             # Free disk after the rollout: remove dangling images (old app
             # versions replaced by the pull above), stopped containers, unused
