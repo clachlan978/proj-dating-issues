@@ -389,7 +389,7 @@ jobs:
           docker compose pull dashboard studio workspace
           # Migrate before starting new code: the workspace writes columns that
           # older schemas do not have.
-          docker compose run --rm -T dashboard npx tsx apps/dashboard/src/scripts/hook-deploy.ts < /dev/null
+          docker compose run --rm -T dashboard node apps/dashboard/bundles/hook-deploy.js < /dev/null
           docker compose up -d
 
           # Free disk after the rollout; named volumes are never pruned.
@@ -462,7 +462,7 @@ jobs:
 
           # 2. Pull and migrate before starting the new code.
           docker compose pull dashboard studio workspace
-          docker compose run --rm -T dashboard npx tsx apps/dashboard/src/scripts/hook-deploy.ts < /dev/null
+          docker compose run --rm -T dashboard node apps/dashboard/bundles/hook-deploy.js < /dev/null
 
           # 3. Roll out and wait for every healthcheck.
           docker compose up -d --remove-orphans --wait --wait-timeout 300
@@ -589,7 +589,7 @@ jobs:
           ssh "${ssh_opts[@]}" "$remote" "cd '$DEPLOY_APP_DIR' && sh -s" <<'REMOTE'
           set -eu
           docker compose pull dashboard studio workspace
-          docker compose run --rm -T dashboard npx tsx apps/dashboard/src/scripts/hook-deploy.ts < /dev/null
+          docker compose run --rm -T dashboard node apps/dashboard/bundles/hook-deploy.js < /dev/null
           docker compose up -d --remove-orphans --wait --wait-timeout 300
 
           for svc in dashboard studio workspace; do
